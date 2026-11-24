@@ -36,7 +36,7 @@ LABEL description="Wazuh Docker Agent (Hardened Ubuntu)"
 
 ENV DEBIAN_FRONTEND=noninteractive
 
-ARG AGENT_VERSION="4.11.1-1"
+ARG AGENT_VERSION="4.14.10-1"
 
 ENV JOIN_MANAGER_MASTER_HOST=""
 ENV JOIN_MANAGER_WORKER_HOST=""
