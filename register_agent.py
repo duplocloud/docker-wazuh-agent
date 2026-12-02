@@ -15,6 +15,8 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import time
 import threading
 
+import host_sca
+
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 try:
     import requests
@@ -27,6 +29,12 @@ health = HealthCheck()
 # Global variables for caching the token
 cached_token = None
 token_expiration = 0
+
+# Manager API retry policy (0 attempts = retry forever)
+API_TIMEOUT = int(os.environ.get("WAZUH_API_TIMEOUT", "30"))
+API_RETRY_MIN_DELAY = int(os.environ.get("WAZUH_API_RETRY_MIN_DELAY", "5"))
+API_RETRY_MAX_DELAY = int(os.environ.get("WAZUH_API_RETRY_MAX_DELAY", "60"))
+API_RETRY_MAX_ATTEMPTS = int(os.environ.get("WAZUH_API_RETRY_MAX_ATTEMPTS", "0"))
 
 def is_wazuh_running():
     """Check if Wazuh agent is running using 'wazuh-control status' and log the output."""
@@ -59,7 +67,7 @@ def get_auth_token():
         "Content-Type": "application/json",
         "Authorization": f"Basic {b64encode(auth).decode()}",
     }
-    response = requests.get(login_url, headers=login_headers, verify=False)  # nosec
+    response = requests.get(login_url, headers=login_headers, verify=False, timeout=API_TIMEOUT)  # nosec
     if response.status_code == 200:
         token_data = response.json()
         cached_token = token_data["data"]["token"]
@@ -102,10 +110,33 @@ def get_serialize(message):
     print(serialized)
 
 
+SECRET_FIELDS = {"key", "token", "password"}
+
+
+def redact(value):
+    """Mask agent enrollment keys and tokens before anything is logged."""
+    if isinstance(value, dict):
+        return {k: ("***" if k in SECRET_FIELDS else redact(v)) for k, v in value.items()}
+    if isinstance(value, list):
+        return [redact(v) for v in value]
+    return value
+
+
 def http_codes_serializer(response, status_code):
-    msg = json.dumps(response, indent=4, sort_keys=True)
     code = f"status: {status_code} - {code_desc(status_code)}"
-    return f"{json.loads(msg)} {code}"
+    return f"{redact(response)} {code}"
+
+
+# Plain-text logs collected when present on the node. Amazon Linux 2023 and
+# other journald-only nodes have none of them; journald covers those.
+HOST_LOG_FILES = ["/var/log/messages", "/var/log/secure", "/var/log/maillog"]
+
+
+def prepare_host_sca():
+    try:
+        host_sca.prepare()
+    except Exception as exception:  # never block the agent on SCA preparation
+        logger.error(f"SCA policy preparation failed: {exception}")
 
 
 def create_config_file():
@@ -116,6 +147,8 @@ def create_config_file():
             join_manager_hostname=join_manager_worker,
             join_manager_port=join_manager_port,
             virus_total_key=virus_total_key,
+            host_root=host_sca.host_root() or "",
+            log_files=[f for f in HOST_LOG_FILES if os.path.exists(f)],
         )
     wazuh_config_file = open("/var/ossec/etc/ossec.conf", "w")
     wazuh_config_file.write(f"{config} \n")
@@ -129,6 +162,31 @@ def create_config_file():
 
 
 def wazuh_api(method, resource, data=None):
+    """Call the Wazuh manager API, retrying with backoff while it is unreachable.
+
+    Connection errors and 5xx responses are retried (the manager restarts or is
+    still starting); any other response is returned to the caller. Without this,
+    a manager restart made the agent pod crash-loop, or worse, made it register
+    the node again as a duplicate agent.
+    """
+    delay = API_RETRY_MIN_DELAY
+    attempt = 0
+    while True:
+        attempt += 1
+        code, response_json = _wazuh_api_once(method, resource, data)
+        if code is not None and code < 500:
+            return code, response_json
+        if API_RETRY_MAX_ATTEMPTS and attempt >= API_RETRY_MAX_ATTEMPTS:
+            return code, response_json
+        logger.warning(
+            f"Wazuh manager API not available for {resource} (status {code}); "
+            f"retry {attempt} in {delay}s"
+        )
+        time.sleep(delay)
+        delay = min(delay * 2, API_RETRY_MAX_DELAY)
+
+
+def _wazuh_api_once(method, resource, data=None):
     global cached_token
 
     try:
@@ -143,19 +201,23 @@ def wazuh_api(method, resource, data=None):
         
         if method.lower() == "post":
             response = requests.post(
-                url, headers=requests_headers, data=json.dumps(data), verify=verify
+                url, headers=requests_headers, data=json.dumps(data), verify=verify,
+                timeout=API_TIMEOUT,
             )
         elif method.lower() == "put":
             response = requests.put(
-                url, headers=requests_headers, data=data, verify=verify
+                url, headers=requests_headers, data=data, verify=verify,
+                timeout=API_TIMEOUT,
             )
         elif method.lower() == "delete":
             response = requests.delete(
-                url, headers=requests_headers, data=data, verify=verify
+                url, headers=requests_headers, data=data, verify=verify,
+                timeout=API_TIMEOUT,
             )
         else:
             response = requests.get(
-                url, headers=requests_headers, params=data, verify=verify
+                url, headers=requests_headers, params=data, verify=verify,
+                timeout=API_TIMEOUT,
             )
 
         code = response.status_code
@@ -165,6 +227,8 @@ def wazuh_api(method, resource, data=None):
         logger.error(f"Error: for resource {resource}, exception {exception}")
         code = None
         response_json = {}
+        if "401" in str(exception) or "Unauthorized" in str(exception):
+            cached_token = None
 
     return code, response_json
 
@@ -180,7 +244,9 @@ health.add_check(check_self)
 
 
 def code_desc(http_status_code):
-    return requests.status_codes._codes[http_status_code][0]
+    if http_status_code is None:
+        return "no response (manager API unreachable)"
+    return requests.status_codes._codes.get(http_status_code, ("unknown",))[0]
 
 
 def add_agent_to_group(wazuh_agent_id, agent_group):
@@ -282,7 +348,7 @@ def wazuh_agent_status(agt_name, pretty=None):
         return wazuh_agnt_name, wazuh_agnt_status, wazuh_agnt_id
     else:
         logger.error(f"Unable to get Wazuh agent status: {response_msg}")
-        return None, None, None
+        raise RuntimeError(f"Unable to get Wazuh agent status: {response_msg}")
 
 
 def wazuh_agent_import_key(wazuh_agent_key):
@@ -365,6 +431,12 @@ if __name__ == "__main__":
     login_url = f"{protocol}://{host}:{port}/{login_endpoint}"
     auth = f"{user}:{password}".encode()
     verify = False
+    # Serve the liveness endpoint right away so kubelet does not kill the pod
+    # while we wait for the manager API.
+    logger.info("Listening on 0.0.0.0:5000")
+    server = HTTPServer(("0.0.0.0", 5000), RequestHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    prepare_host_sca()
     create_config_file()
     # Check if the agent exists before adding it
     agent_name, agent_status, agent_id = wazuh_agent_status(node_name)
@@ -404,6 +476,4 @@ if __name__ == "__main__":
     # Start Wazuh monitoring in a background thread
     monitor_thread = threading.Thread(target=monitor_wazuh_agent, daemon=True)
     monitor_thread.start()
-    logger.info("Listening on 0.0.0.0:5000")
-    server = HTTPServer(("0.0.0.0", 5000), RequestHandler)
-    server.serve_forever()
+    monitor_thread.join()

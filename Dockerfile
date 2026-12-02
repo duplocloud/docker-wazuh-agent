@@ -59,6 +59,7 @@ RUN apt-get update && apt-get upgrade -y && \
       python3 \
       python3-pip \
       python3-setuptools \
+      rpm \
       systemd \
       systemd-sysv \
       libsystemd-dev \
@@ -81,7 +82,20 @@ RUN curl -fsSL https://packages.wazuh.com/key/GPG-KEY-WAZUH \
     > /etc/apt/sources.list.d/wazuh.list && \
     apt-get update && \
     apt-get install -y wazuh-agent=${AGENT_VERSION} && \
+    # The package's install script keeps only the SCA policy for the image's
+    # own OS (Ubuntu); keep every upstream policy from the same .deb so
+    # host_sca.py can pick the one matching the node.
+    cd /tmp && apt-get download wazuh-agent=${AGENT_VERSION} && \
+    dpkg-deb -x wazuh-agent_*.deb /tmp/wazuh-deb && \
+    mv /tmp/wazuh-deb/var/ossec/packages_files/agent_installation_scripts/sca /var/ossec/sca-policies && \
+    rm -rf /tmp/wazuh-deb /tmp/wazuh-agent_*.deb && cd / && \
     rm -rf /var/lib/apt/lists/*
+
+# Syscollector lists RPM packages by running `rpm`; Ubuntu's rpm looks for its
+# database in ~/.rpmdb, so point it at the node's /var/lib/rpm (mounted from the
+# host). Without this, RPM-based nodes report no packages and vulnerability
+# detection has nothing to match.
+RUN mkdir -p /etc/rpm && printf '%%_dbpath /var/lib/rpm\n' > /etc/rpm/macros.wazuh-host
 
 # App files
 COPY *.py *.jinja2 /var/ossec/
@@ -119,12 +133,13 @@ RUN pip3 install \
            /usr/local/lib/python3.12/dist-packages/pip-*.dist-info \
            /usr/local/bin/pip3 /usr/local/bin/pip
 
-# SCA policies
-RUN mkdir -p /var/ossec/ruleset/sca
-COPY sca/*.yml /var/ossec/ruleset/sca/
-RUN chown -R root:wazuh /var/ossec/ruleset/sca && \
-    chmod 750 /var/ossec/ruleset/sca && \
-    chmod 640 /var/ossec/ruleset/sca/*.yml
+# SCA policies: host_sca.py installs the Linux policies shipped with the agent
+# package at start-up, rewritten to check the node instead of this container.
+# Seed the directory now so the image also works without that step.
+RUN mkdir -p /var/ossec/ruleset/sca && \
+    python3 -I /var/ossec/host_sca.py && \
+    chown -R root:wazuh /var/ossec/ruleset/sca && \
+    chmod 750 /var/ossec/ruleset/sca
 
 EXPOSE 5000
 ENTRYPOINT ["./register_agent.py"]

@@ -51,6 +51,10 @@
 
     <!-- Frequency that rootcheck is executed - every 12 hours -->
     <frequency>43200</frequency>
+{% if host_root %}
+    <!-- Scan the node's root filesystem (mounted at host_root), not the container -->
+    <base_directory>{{ host_root }}</base_directory>
+{% endif %}
 
     <rootkit_files>etc/shared/rootkit_files.txt</rootkit_files>
     <rootkit_trojans>etc/shared/rootkit_trojans.txt</rootkit_trojans>
@@ -204,19 +208,11 @@
     <location>/var/ossec/logs/active-responses.log</location>
   </localfile>
 
+{% for log_file in log_files %}
   <localfile>
     <log_format>syslog</log_format>
-    <location>/var/log/messages</location>
+    <location>{{ log_file }}</location>
   </localfile>
-
-  <localfile>
-    <log_format>syslog</log_format>
-    <location>/var/log/secure</location>
-  </localfile>
-
-  <localfile>
-    <log_format>syslog</log_format>
-    <location>/var/log/maillog</location>
-  </localfile>
+{% endfor %}
 
 </ossec_config>
