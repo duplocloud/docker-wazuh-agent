@@ -60,6 +60,9 @@
     <rootkit_trojans>etc/shared/rootkit_trojans.txt</rootkit_trojans>
 
     <skip_nfs>yes</skip_nfs>
+
+    <!-- Kubernetes writes world-writable per-container termination logs by design -->
+    <ignore type="sregex">/var/lib/kubelet/pods/|/termination-log$</ignore>
   </rootcheck>
 
   <wodle name="cis-cat">
@@ -116,8 +119,9 @@
     <scan_on_start>yes</scan_on_start>
 
     <!-- Directories to check  (perform all possible verifications) -->
-    <directories>/root/etc,/root/usr/bin,/root/usr/sbin</directories>
-    <directories>/root/bin,/root/sbin,/root/boot</directories>
+    <!-- realtime: report changes as they happen instead of at the 12h scan -->
+    <directories realtime="yes">/root/etc,/root/usr/bin,/root/usr/sbin</directories>
+    <directories realtime="yes">/root/bin,/root/sbin,/root/boot</directories>
 
     <!-- Files/directories to ignore -->
     <ignore>/root/etc/mtab</ignore>

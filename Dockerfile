@@ -55,6 +55,7 @@ RUN apt-get update && apt-get upgrade -y && \
       ca-certificates \
       gnupg \
       inotify-tools \
+      net-tools \
       procps \
       python3 \
       python3-pip \
